@@ -1,0 +1,387 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Cat's Cradle — Hand Strings</title>
+<style>
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  body {
+    background: #020814;
+    overflow: hidden;
+    font-family: 'Courier New', monospace;
+    color: #00ffff;
+  }
+  #container {
+    position: relative;
+    width: 100vw;
+    height: 100vh;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+  }
+  #videoEl {
+    position: absolute;
+    width: 100%;
+    height: 100%;
+    object-fit: cover;
+    transform: scaleX(-1);
+    opacity: 0.18;
+    filter: saturate(0) brightness(0.7);
+  }
+  #glowCanvas {
+    position: absolute;
+    top: 0; left: 0;
+    width: 100%;
+    height: 100%;
+    pointer-events: none;
+  }
+  #ui {
+    position: absolute;
+    top: 18px;
+    left: 50%;
+    transform: translateX(-50%);
+    text-align: center;
+    z-index: 10;
+    pointer-events: none;
+  }
+  #ui h1 {
+    font-size: 13px;
+    letter-spacing: 0.35em;
+    text-transform: uppercase;
+    color: #00ffff;
+    text-shadow: 0 0 12px #00ffff88;
+    opacity: 0.7;
+  }
+  #status {
+    font-size: 10px;
+    letter-spacing: 0.2em;
+    color: #ff00ff88;
+    margin-top: 4px;
+  }
+  #scanlines {
+    position: absolute;
+    top: 0; left: 0;
+    width: 100%; height: 100%;
+    pointer-events: none;
+    z-index: 5;
+    background: repeating-linear-gradient(
+      to bottom,
+      transparent,
+      transparent 2px,
+      rgba(0,0,0,0.07) 2px,
+      rgba(0,0,0,0.07) 4px
+    );
+  }
+</style>
+</head>
+<body>
+<div id="container">
+  <video id="videoEl" autoplay playsinline muted></video>
+  <canvas id="glowCanvas"></canvas>
+  <div id="scanlines"></div>
+  <div id="ui">
+    <h1>✦ Cat's Cradle ✦</h1>
+    <div id="status">Initializing camera...</div>
+  </div>
+</div>
+
+<script src="https://cdn.jsdelivr.net/npm/@mediapipe/hands@0.4.1646424915/hands.js" crossorigin="anonymous"></script>
+<script src="https://cdn.jsdelivr.net/npm/@mediapipe/camera_utils@0.3.1640029074/camera_utils.js" crossorigin="anonymous"></script>
+
+<script>
+const videoEl = document.getElementById('videoEl');
+const canvas = document.getElementById('glowCanvas');
+const ctx = canvas.getContext('2d');
+const statusEl = document.getElementById('status');
+
+let W, H;
+let handsData = [];
+let particles = [];
+let frame = 0;
+
+// Fingertip landmark indices
+const FINGERTIPS = [4, 8, 12, 16, 20];
+const ALL_LANDMARKS = Array.from({length: 21}, (_, i) => i);
+
+function resize() {
+  W = canvas.width = window.innerWidth;
+  H = canvas.height = window.innerHeight;
+}
+resize();
+window.addEventListener('resize', resize);
+
+// ── Particle system ──────────────────────────────────────────────
+function spawnParticles(x, y, color) {
+  for (let i = 0; i < 18; i++) {
+    const angle = Math.random() * Math.PI * 2;
+    const speed = 1.5 + Math.random() * 4;
+    particles.push({
+      x, y,
+      vx: Math.cos(angle) * speed,
+      vy: Math.sin(angle) * speed,
+      life: 1,
+      decay: 0.03 + Math.random() * 0.05,
+      size: 1.5 + Math.random() * 3,
+      color
+    });
+  }
+}
+
+function updateParticles() {
+  for (let i = particles.length - 1; i >= 0; i--) {
+    const p = particles[i];
+    p.x += p.vx;
+    p.y += p.vy;
+    p.vx *= 0.94;
+    p.vy *= 0.94;
+    p.life -= p.decay;
+    if (p.life <= 0) { particles.splice(i, 1); continue; }
+    ctx.save();
+    ctx.globalAlpha = p.life * 0.9;
+    ctx.shadowBlur = 10;
+    ctx.shadowColor = p.color;
+    ctx.fillStyle = p.color;
+    ctx.beginPath();
+    ctx.arc(p.x, p.y, p.size * p.life, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.restore();
+  }
+}
+
+// ── Color helpers ─────────────────────────────────────────────────
+function lerpColor(c1, c2, t) {
+  const r = (c1.r + (c2.r - c1.r) * t) | 0;
+  const g = (c1.g + (c2.g - c1.g) * t) | 0;
+  const b = (c1.b + (c2.b - c1.b) * t) | 0;
+  return `rgb(${r},${g},${b})`;
+}
+const CYAN    = {r: 0,   g: 255, b: 255};
+const MAGENTA = {r: 255, g: 0,   b: 255};
+const YELLOW  = {r: 255, g: 255, b: 0  };
+
+function stringColor(t) {
+  if (t < 0.5) return lerpColor(CYAN, MAGENTA, t * 2);
+  return lerpColor(MAGENTA, YELLOW, (t - 0.5) * 2);
+}
+
+// ── Coordinate mapping (mirror) ───────────────────────────────────
+function lmToScreen(lm) {
+  return {
+    x: (1 - lm.x) * W,
+    y: lm.y * H
+  };
+}
+
+// ── Draw glowing dot ──────────────────────────────────────────────
+function drawDot(x, y, r, color, glow) {
+  ctx.save();
+  ctx.shadowBlur = glow;
+  ctx.shadowColor = color;
+  ctx.fillStyle = color;
+  ctx.beginPath();
+  ctx.arc(x, y, r, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.restore();
+}
+
+// ── Draw glowing line ─────────────────────────────────────────────
+function drawGlowLine(x1, y1, x2, y2, color, width, blur) {
+  ctx.save();
+  ctx.shadowBlur = blur;
+  ctx.shadowColor = color;
+  ctx.strokeStyle = color;
+  ctx.lineWidth = width;
+  ctx.lineCap = 'round';
+  ctx.beginPath();
+  ctx.moveTo(x1, y1);
+  ctx.lineTo(x2, y2);
+  ctx.stroke();
+  ctx.restore();
+}
+
+// ── Draw skeleton connections ─────────────────────────────────────
+const CONNECTIONS = [
+  [0,1],[1,2],[2,3],[3,4],
+  [0,5],[5,6],[6,7],[7,8],
+  [5,9],[9,10],[10,11],[11,12],
+  [9,13],[13,14],[14,15],[15,16],
+  [13,17],[17,18],[18,19],[19,20],
+  [0,17]
+];
+
+function drawSkeleton(landmarks, baseColor, alpha) {
+  ctx.save();
+  ctx.globalAlpha = alpha;
+  for (const [a, b] of CONNECTIONS) {
+    const pa = lmToScreen(landmarks[a]);
+    const pb = lmToScreen(landmarks[b]);
+    drawGlowLine(pa.x, pa.y, pb.x, pb.y, baseColor, 1.2, 8);
+  }
+  ctx.restore();
+}
+
+// ── Main draw ─────────────────────────────────────────────────────
+let prevTouchState = false;
+
+function draw() {
+  frame++;
+  ctx.clearRect(0, 0, W, H);
+
+  // Subtle ambient vignette
+  const vg = ctx.createRadialGradient(W/2, H/2, H*0.25, W/2, H/2, H*0.85);
+  vg.addColorStop(0, 'rgba(0,0,0,0)');
+  vg.addColorStop(1, 'rgba(0,4,20,0.6)');
+  ctx.fillStyle = vg;
+  ctx.fillRect(0, 0, W, H);
+
+  let leftHand = null, rightHand = null;
+
+  for (const hand of handsData) {
+    const label = hand.label; // 'Left' or 'Right' from MediaPipe (camera-space)
+    // Because video is mirrored, MediaPipe 'Left' appears as right on screen
+    if (label === 'Left') rightHand = hand.landmarks;
+    else leftHand = hand.landmarks;
+  }
+
+  // Draw skeletons
+  if (leftHand)  drawSkeleton(leftHand,  '#00ffff', 0.35);
+  if (rightHand) drawSkeleton(rightHand, '#FF0000', 0.35);
+
+  // Draw landmark dots
+  for (const hand of handsData) {
+    const isLeft = hand.label === 'Right'; // mirrored
+    const dotColor = isLeft ? '#00ffff' : '#ff00ff';
+    for (const lm of hand.landmarks) {
+      const p = lmToScreen(lm);
+      const isTip = FINGERTIPS.includes(hand.landmarks.indexOf(lm));
+      drawDot(p.x, p.y, isTip ? 5 : 2.5, dotColor, isTip ? 22 : 10);
+    }
+  }
+
+  // ── Cat's cradle strings ─────────────────────────────────────────
+  if (leftHand && rightHand) {
+    const lTips = FINGERTIPS.map(i => lmToScreen(leftHand[i]));
+    const rTips = FINGERTIPS.map(i => lmToScreen(rightHand[i]));
+
+    // Compute max distance for elastic effect
+    let maxDist = 0;
+    for (let i = 0; i < FINGERTIPS.length; i++) {
+      const dx = rTips[i].x - lTips[i].x;
+      const dy = rTips[i].y - lTips[i].y;
+      maxDist = Math.max(maxDist, Math.sqrt(dx*dx + dy*dy));
+    }
+    const maxPossible = Math.sqrt(W*W + H*H);
+    const stretch = Math.min(maxDist / (maxPossible * 0.5), 1);
+
+    // Cross-connect: each left fingertip to all right fingertips
+    for (let i = 0; i < FINGERTIPS.length; i++) {
+      for (let j = 0; j < FINGERTIPS.length; j++) {
+        const lp = lTips[i];
+        const rp = rTips[j];
+        const dx = rp.x - lp.x;
+        const dy = rp.y - lp.y;
+        const dist = Math.sqrt(dx*dx + dy*dy);
+        const t = (i + j) / (FINGERTIPS.length * 4 - 4);
+        const color = stringColor((t + stretch * 0.3 + frame * 0.003) % 1);
+
+        // Thickness: thicker when stretched
+        const lineW = 0.5 + stretch * 1.5;
+        const glowStr = 81 + stretch * 20;
+
+        // Multi-pass glow for laser beam effect
+        ctx.save();
+        ctx.globalAlpha = 0.15 + stretch * 0.2;
+        drawGlowLine(lp.x, lp.y, rp.x, rp.y, color, lineW * 4, glowStr * 2);
+        ctx.globalAlpha = 0.4;
+        drawGlowLine(lp.x, lp.y, rp.x, rp.y, color, lineW * 2.5, glowStr);
+        ctx.globalAlpha = 0.9;
+        drawGlowLine(lp.x, lp.y, rp.x, rp.y, '#ffffff', lineW * 0.3, 2);
+        ctx.restore();
+
+        // Touch detection → particle burst
+        if (dist < 30) {
+          if (!prevTouchState) {
+            spawnParticles((lp.x + rp.x) / 2, (lp.y + rp.y) / 2, color);
+          }
+          prevTouchState = true;
+        }
+      }
+    }
+
+    // Check if any pair no longer touches
+    let anyTouch = false;
+    for (let i = 0; i < FINGERTIPS.length; i++) {
+      const dx = rTips[i].x - lTips[i].x;
+      const dy = rTips[i].y - lTips[i].y;
+      if (Math.sqrt(dx*dx + dy*dy) < 30) { anyTouch = true; break; }
+    }
+    if (!anyTouch) prevTouchState = false;
+  }
+
+  updateParticles();
+  requestAnimationFrame(draw);
+}
+
+// ── MediaPipe setup ───────────────────────────────────────────────
+async function init() {
+  statusEl.textContent = 'Requesting camera...';
+
+  let stream;
+  try {
+    stream = await navigator.mediaDevices.getUserMedia({ video: { width: 1280, height: 720 } });
+  } catch(e) {
+    statusEl.textContent = '⚠ Camera access denied';
+    return;
+  }
+
+  videoEl.srcObject = stream;
+  await new Promise(r => videoEl.onloadedmetadata = r);
+  videoEl.play();
+
+  statusEl.textContent = 'Loading hand model...';
+
+  const hands = new Hands({
+    locateFile: f => `https://cdn.jsdelivr.net/npm/@mediapipe/hands@0.4.1646424915/${f}`
+  });
+
+  hands.setOptions({
+    maxNumHands: 2,
+    modelComplexity: 1,
+    minDetectionConfidence: 0.7,
+    minTrackingConfidence: 0.6
+  });
+
+  hands.onResults(results => {
+    handsData = [];
+    if (results.multiHandLandmarks) {
+      for (let i = 0; i < results.multiHandLandmarks.length; i++) {
+        handsData.push({
+          landmarks: results.multiHandLandmarks[i],
+          label: results.multiHandedness[i].label
+        });
+      }
+    }
+    const count = handsData.length;
+    statusEl.textContent = count === 0
+      ? 'Show your hands ✦'
+      : count === 1
+        ? 'One hand detected — bring the other!'
+        : '✦ Both hands detected ✦';
+  });
+
+  const camera = new Camera(videoEl, {
+    onFrame: async () => { await hands.send({ image: videoEl }); },
+    width: 1280,
+    height: 720
+  });
+
+  await camera.start();
+  statusEl.textContent = 'Show your hands ✦';
+  draw();
+}
+
+init();
+</script>
+</body>
+</html>
